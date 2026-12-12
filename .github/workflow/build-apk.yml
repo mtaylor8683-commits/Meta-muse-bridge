@@ -1,0 +1,580 @@
+name: Build Meta Muse Bridge APK
+
+on:
+  push:
+    branches: [ "**" ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate Android project files
+        run: |
+          mkdir -p app/src/main/java/com/muse/launcher app/src/main/res/drawable
+          cat << 'MUSE_FILE_EOF' > settings.gradle.kts
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+
+          rootProject.name = "MetaMuseBridge"
+          include(":app")
+
+          MUSE_FILE_EOF
+
+          cat << 'MUSE_FILE_EOF' > build.gradle.kts
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+
+          MUSE_FILE_EOF
+
+          cat << 'MUSE_FILE_EOF' > gradle.properties
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          android.nonTransitiveRClass=true
+
+          MUSE_FILE_EOF
+
+          cat << 'MUSE_FILE_EOF' > app/build.gradle.kts
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.muse.launcher"
+              compileSdk = 35
+
+              defaultConfig {
+                  applicationId = "com.muse.launcher"
+                  minSdk = 26
+                  targetSdk = 35
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.15.0")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("androidx.activity:activity-ktx:1.9.3")
+          }
+
+          MUSE_FILE_EOF
+
+          cat << 'MUSE_FILE_EOF' > app/src/main/res/drawable/ic_launcher.xml
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:fillColor="#0A0C10"
+                  android:pathData="M0,0h108v108h-108z" />
+              <path
+                  android:fillColor="#00000000"
+                  android:strokeColor="#F59E0B"
+                  android:strokeWidth="4"
+                  android:pathData="M54,24 A30,30 0 1,1 53.99,24 Z" />
+              <path
+                  android:fillColor="#F59E0B"
+                  android:pathData="M54,42 A12,12 0 1,1 53.99,42 Z" />
+          </vector>
+
+          MUSE_FILE_EOF
+
+          cat << 'MUSE_FILE_EOF' > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <!-- Required on Android 11+ to see and launch Meta's Muse app -->
+              <queries>
+                  <package android:name="com.facebook.aura" />
+                  <intent>
+                      <action android:name="android.intent.action.VOICE_COMMAND" />
+                  </intent>
+                  <intent>
+                      <action android:name="android.intent.action.ASSIST" />
+                  </intent>
+              </queries>
+
+              <application
+                  android:allowBackup="true"
+                  android:icon="@drawable/ic_launcher"
+                  android:label="Meta Muse Bridge"
+                  android:supportsRtl="true"
+                  android:theme="@style/Theme.AppCompat.NoActionBar">
+
+                  <service
+                      android:name=".MetaMuseVoiceTriggerService"
+                      android:exported="false"
+                      android:foregroundServiceType="microphone" />
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTask">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+
+          MUSE_FILE_EOF
+
+          cat << 'MUSE_FILE_EOF' > app/src/main/java/com/muse/launcher/MetaMuseVoiceTriggerService.kt
+          package com.muse.launcher
+
+          import android.Manifest
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.content.pm.ServiceInfo
+          import android.media.AudioFormat
+          import android.media.AudioRecord
+          import android.media.MediaRecorder
+          import android.os.Build
+          import android.os.IBinder
+          import android.os.PowerManager
+          import androidx.core.app.NotificationCompat
+          import androidx.core.content.ContextCompat
+          import kotlin.concurrent.thread
+          import kotlin.math.sqrt
+
+          class MetaMuseVoiceTriggerService : Service() {
+
+              @Volatile
+              private var running = false
+              private var audioRecord: AudioRecord? = null
+              private var wakeLock: PowerManager.WakeLock? = null
+              private var lastTriggerTimeMs = 0L
+
+              override fun onCreate() {
+                  super.onCreate()
+                  createNotificationChannel()
+                  val pm = getSystemService(POWER_SERVICE) as PowerManager
+                  wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MetaMuseBridge::VoiceTrigger").apply {
+                      acquire(24 * 60 * 60 * 1000L)
+                  }
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == ACTION_STOP) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+
+                  val hasMic = ContextCompat.checkSelfPermission(
+                      this,
+                      Manifest.permission.RECORD_AUDIO
+                  ) == PackageManager.PERMISSION_GRANTED
+
+                  if (!hasMic) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+
+                  startForegroundNotification()
+                  if (!running) {
+                      running = true
+                      startListeningLoop()
+                  }
+                  return START_STICKY
+              }
+
+              private fun startForegroundNotification() {
+                  val openAppIntent = PendingIntent.getActivity(
+                      this,
+                      0,
+                      Intent(this, MainActivity::class.java),
+                      PendingIntent.FLAG_IMMUTABLE
+                  )
+
+                  val stopIntent = PendingIntent.getService(
+                      this,
+                      1,
+                      Intent(this, MetaMuseVoiceTriggerService::class.java).apply { action = ACTION_STOP },
+                      PendingIntent.FLAG_IMMUTABLE
+                  )
+
+                  val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
+                      .setContentTitle("Meta Muse Voice Bridge Active")
+                      .setContentText("Speak anytime to launch Meta's Muse app")
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                      .setContentIntent(openAppIntent)
+                      .addAction(android.R.drawable.ic_media_pause, "Pause", stopIntent)
+                      .setOngoing(true)
+                      .build()
+
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                      startForeground(101, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                  } else {
+                      startForeground(101, notification)
+                  }
+              }
+
+              private fun startListeningLoop() {
+                  thread(isDaemon = true, name = "MetaMuseVoiceMonitor") {
+                      val sampleRate = 16000
+                      val minBuf = AudioRecord.getMinBufferSize(
+                          sampleRate,
+                          AudioFormat.CHANNEL_IN_MONO,
+                          AudioFormat.ENCODING_PCM_16BIT
+                      ).coerceAtLeast(2048)
+
+                      val recorder = AudioRecord(
+                          MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                          sampleRate,
+                          AudioFormat.CHANNEL_IN_MONO,
+                          AudioFormat.ENCODING_PCM_16BIT,
+                          minBuf * 2
+                      )
+                      audioRecord = recorder
+
+                      val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                      val buffer = ShortArray(1024)
+                      var consecutiveSpeechFrames = 0
+
+                      try {
+                          recorder.startRecording()
+                          while (running) {
+                              val readCount = recorder.read(buffer, 0, buffer.size)
+                              if (readCount <= 0) continue
+
+                              var sumSquares = 0.0
+                              for (i in 0 until readCount) {
+                                  val s = buffer[i].toDouble()
+                                  sumSquares += s * s
+                              }
+                              val rms = sqrt(sumSquares / readCount)
+
+                              val threshold = prefs.getInt(KEY_RMS_THRESHOLD, DEFAULT_RMS_THRESHOLD)
+                              val cooldownMs = prefs.getLong(KEY_COOLDOWN_MS, DEFAULT_COOLDOWN_MS)
+
+                              if (rms >= threshold) {
+                                  consecutiveSpeechFrames++
+                              } else {
+                                  consecutiveSpeechFrames = 0
+                              }
+
+                              val now = System.currentTimeMillis()
+                              if (consecutiveSpeechFrames >= 4 && (now - lastTriggerTimeMs) > cooldownMs) {
+                                  lastTriggerTimeMs = now
+                                  consecutiveSpeechFrames = 0
+                                  val directMeta = prefs.getBoolean(KEY_PREFER_DIRECT_META, DEFAULT_DIRECT_META)
+                                  launchMetaMuse(directMeta)
+                              }
+                          }
+                      } catch (_: Throwable) {
+                          // Stop safely on audio hardware release
+                      } finally {
+                          try {
+                              recorder.stop()
+                          } catch (_: Throwable) {
+                          }
+                          recorder.release()
+                          audioRecord = null
+                      }
+                  }
+              }
+
+              private fun launchMetaMuse(preferDirectMeta: Boolean) {
+                  val metaIntent = packageManager.getLaunchIntentForPackage(META_MUSE_PACKAGE)?.apply {
+                      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                  }
+                  val voiceCommandIntent = Intent(Intent.ACTION_VOICE_COMMAND).apply {
+                      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  }
+                  val assistIntent = Intent(Intent.ACTION_ASSIST).apply {
+                      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  }
+
+                  val candidates = if (preferDirectMeta) {
+                      listOfNotNull(metaIntent, voiceCommandIntent, assistIntent)
+                  } else {
+                      listOfNotNull(voiceCommandIntent, assistIntent, metaIntent)
+                  }
+
+                  for (candidate in candidates) {
+                      try {
+                          startActivity(candidate)
+                          return
+                      } catch (_: Throwable) {
+                          // Try next fallback intent
+                      }
+                  }
+              }
+
+              override fun onDestroy() {
+                  running = false
+                  wakeLock?.let { if (it.isHeld) it.release() }
+                  super.onDestroy()
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              private fun createNotificationChannel() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      val channel = NotificationChannel(
+                          CHANNEL_ID,
+                          "Meta Muse Voice Bridge",
+                          NotificationManager.IMPORTANCE_LOW
+                      )
+                      getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+                  }
+              }
+
+              companion object {
+                  const val ACTION_STOP = "com.muse.launcher.STOP"
+                  const val META_MUSE_PACKAGE = "com.facebook.aura"
+                  const val PREFS_NAME = "meta_muse_bridge_prefs"
+                  const val KEY_RMS_THRESHOLD = "rms_threshold"
+                  const val KEY_COOLDOWN_MS = "cooldown_ms"
+                  const val KEY_PREFER_DIRECT_META = "prefer_direct_meta"
+                  const val DEFAULT_RMS_THRESHOLD = 1600
+                  const val DEFAULT_COOLDOWN_MS = 15000L
+                  const val DEFAULT_DIRECT_META = false
+                  private const val CHANNEL_ID = "meta_muse_voice_bridge_channel"
+              }
+          }
+
+          MUSE_FILE_EOF
+
+          cat << 'MUSE_FILE_EOF' > app/src/main/java/com/muse/launcher/MainActivity.kt
+          package com.muse.launcher
+
+          import android.Manifest
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.RadioButton
+          import android.widget.RadioGroup
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.content.ContextCompat
+
+          class MainActivity : AppCompatActivity() {
+
+              private lateinit var statusText: TextView
+
+              private val permissionLauncher = registerForActivityResult(
+                  ActivityResultContracts.RequestMultiplePermissions()
+              ) { results ->
+                  val micOk = results[Manifest.permission.RECORD_AUDIO] == true ||
+                      ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                  if (micOk) {
+                      startBridgeService()
+                  } else {
+                      statusText.text = "Microphone permission is required so the bridge can hear when you speak."
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val prefs = getSharedPreferences(MetaMuseVoiceTriggerService.PREFS_NAME, MODE_PRIVATE)
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(Color.parseColor("#0A0C10"))
+                      setPadding(56, 80, 56, 64)
+                  }
+
+                  val title = TextView(this).apply {
+                      text = "Meta Muse Voice Bridge"
+                      textSize = 24f
+                      setTextColor(Color.parseColor("#F3F4F6"))
+                  }
+
+                  val subtitle = TextView(this).apply {
+                      text = "Listens hands-free in the background and launches Meta's Muse (or your Default Digital Assistant) whenever you start speaking."
+                      textSize = 14f
+                      setTextColor(Color.parseColor("#9CA3AF"))
+                      setPadding(0, 16, 0, 36)
+                  }
+
+                  statusText = TextView(this).apply {
+                      text = "Tap Start Always-On Bridge to arm hands-free detection."
+                      textSize = 14f
+                      setTextColor(Color.parseColor("#FBBF24"))
+                      setPadding(0, 0, 0, 32)
+                  }
+
+                  val modeLabel = TextView(this).apply {
+                      text = "Launch Target"
+                      textSize = 13f
+                      setTextColor(Color.parseColor("#D1D5DB"))
+                      setPadding(0, 12, 0, 8)
+                  }
+
+                  val targetGroup = RadioGroup(this)
+                  val optDefaultAssistant = RadioButton(this).apply {
+                      id = 1001
+                      text = "Default Digital Assistant (ACTION_VOICE_COMMAND)"
+                      setTextColor(Color.parseColor("#E5E7EB"))
+                  }
+                  val optDirectMeta = RadioButton(this).apply {
+                      id = 1002
+                      text = "Direct Launch Meta Muse (com.facebook.aura)"
+                      setTextColor(Color.parseColor("#E5E7EB"))
+                  }
+                  targetGroup.addView(optDefaultAssistant)
+                  targetGroup.addView(optDirectMeta)
+
+                  val preferDirect = prefs.getBoolean(
+                      MetaMuseVoiceTriggerService.KEY_PREFER_DIRECT_META,
+                      MetaMuseVoiceTriggerService.DEFAULT_DIRECT_META
+                  )
+                  targetGroup.check(if (preferDirect) 1002 else 1001)
+                  targetGroup.setOnCheckedChangeListener { _, checkedId ->
+                      prefs.edit().putBoolean(
+                          MetaMuseVoiceTriggerService.KEY_PREFER_DIRECT_META,
+                          checkedId == 1002
+                      ).apply()
+                  }
+
+                  val startBtn = Button(this).apply {
+                      text = "Start Always-On Bridge"
+                      setBackgroundColor(Color.parseColor("#F59E0B"))
+                      setTextColor(Color.parseColor("#0A0C10"))
+                      gravity = Gravity.CENTER
+                      setOnClickListener { ensurePermissionsAndStart() }
+                  }
+
+                  val stopBtn = Button(this).apply {
+                      text = "Pause Bridge"
+                      setBackgroundColor(Color.parseColor("#181C24"))
+                      setTextColor(Color.parseColor("#F3F4F6"))
+                      setOnClickListener {
+                          stopService(Intent(this@MainActivity, MetaMuseVoiceTriggerService::class.java))
+                          statusText.text = "Paused."
+                      }
+                  }
+
+                  val defaultAppsBtn = Button(this).apply {
+                      text = "Open Android Default Assistant Settings"
+                      setBackgroundColor(Color.parseColor("#12151C"))
+                      setTextColor(Color.parseColor("#D1D5DB"))
+                      setOnClickListener {
+                          try {
+                              startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
+                          } catch (_: Throwable) {
+                              Toast.makeText(this@MainActivity, "Open Settings > Apps > Default apps", Toast.LENGTH_LONG).show()
+                          }
+                      }
+                  }
+
+                  root.addView(title)
+                  root.addView(subtitle)
+                  root.addView(statusText)
+                  root.addView(modeLabel)
+                  root.addView(targetGroup)
+                  root.addView(startBtn)
+                  root.addView(stopBtn)
+                  root.addView(defaultAppsBtn)
+                  setContentView(root)
+              }
+
+              private fun ensurePermissionsAndStart() {
+                  val needed = mutableListOf<String>()
+                  if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                      != PackageManager.PERMISSION_GRANTED
+                  ) {
+                      needed.add(Manifest.permission.RECORD_AUDIO)
+                  }
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                      ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                      != PackageManager.PERMISSION_GRANTED
+                  ) {
+                      needed.add(Manifest.permission.POST_NOTIFICATIONS)
+                  }
+
+                  if (needed.isEmpty()) {
+                      startBridgeService()
+                  } else {
+                      permissionLauncher.launch(needed.toTypedArray())
+                  }
+              }
+
+              private fun startBridgeService() {
+                  val intent = Intent(this, MetaMuseVoiceTriggerService::class.java)
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      startForegroundService(intent)
+                  } else {
+                      startService(intent)
+                  }
+                  statusText.text = "Listening in background. Speak anytime to trigger Meta's Muse."
+              }
+          }
+
+          MUSE_FILE_EOF
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Build Debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MetaMuseBridge-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
