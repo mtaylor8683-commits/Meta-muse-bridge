@@ -64,8 +64,8 @@ jobs:
                   applicationId = "com.muse.launcher"
                   minSdk = 26
                   targetSdk = 35
-                  versionCode = 1
-                  versionName = "1.0"
+                  versionCode = 2
+                  versionName = "1.1"
               }
 
               buildTypes {
@@ -123,6 +123,8 @@ jobs:
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <!-- Required on Android 10+ so the background service can launch Meta Muse -->
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
               <!-- Required on Android 11+ to see and launch Meta's Muse app -->
               <queries>
@@ -170,6 +172,7 @@ jobs:
           import android.app.NotificationManager
           import android.app.PendingIntent
           import android.app.Service
+          import android.content.Context
           import android.content.Intent
           import android.content.pm.PackageManager
           import android.content.pm.ServiceInfo
@@ -213,6 +216,7 @@ jobs:
                   ) == PackageManager.PERMISSION_GRANTED
 
                   if (!hasMic) {
+                      lastStatusMessage = "Missing microphone permission."
                       stopSelf()
                       return START_NOT_STICKY
                   }
@@ -220,6 +224,7 @@ jobs:
                   startForegroundNotification()
                   if (!running) {
                       running = true
+                      isServiceRunning = true
                       startListeningLoop()
                   }
                   return START_STICKY
@@ -242,7 +247,7 @@ jobs:
 
                   val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
                       .setContentTitle("Meta Muse Voice Bridge Active")
-                      .setContentText("Speak anytime to launch Meta's Muse app")
+                      .setContentText("Listening — speak anytime to open Meta Muse")
                       .setSmallIcon(android.R.drawable.ic_btn_speak_now)
                       .setContentIntent(openAppIntent)
                       .addAction(android.R.drawable.ic_media_pause, "Pause", stopIntent)
@@ -265,8 +270,9 @@ jobs:
                           AudioFormat.ENCODING_PCM_16BIT
                       ).coerceAtLeast(2048)
 
+                      // Use AudioSource.MIC so normal speech volume has full gain
                       val recorder = AudioRecord(
-                          MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                          MediaRecorder.AudioSource.MIC,
                           sampleRate,
                           AudioFormat.CHANNEL_IN_MONO,
                           AudioFormat.ENCODING_PCM_16BIT,
@@ -280,6 +286,7 @@ jobs:
 
                       try {
                           recorder.startRecording()
+                          lastStatusMessage = "Listening actively..."
                           while (running) {
                               val readCount = recorder.read(buffer, 0, buffer.size)
                               if (readCount <= 0) continue
@@ -289,7 +296,8 @@ jobs:
                                   val s = buffer[i].toDouble()
                                   sumSquares += s * s
                               }
-                              val rms = sqrt(sumSquares / readCount)
+                              val rms = sqrt(sumSquares / readCount).toInt()
+                              currentRmsLevel = rms
 
                               val threshold = prefs.getInt(KEY_RMS_THRESHOLD, DEFAULT_RMS_THRESHOLD)
                               val cooldownMs = prefs.getLong(KEY_COOLDOWN_MS, DEFAULT_COOLDOWN_MS)
@@ -301,16 +309,23 @@ jobs:
                               }
 
                               val now = System.currentTimeMillis()
-                              if (consecutiveSpeechFrames >= 4 && (now - lastTriggerTimeMs) > cooldownMs) {
+                              if (consecutiveSpeechFrames >= 3 && (now - lastTriggerTimeMs) > cooldownMs) {
                                   lastTriggerTimeMs = now
                                   consecutiveSpeechFrames = 0
                                   val directMeta = prefs.getBoolean(KEY_PREFER_DIRECT_META, DEFAULT_DIRECT_META)
-                                  launchMetaMuse(directMeta)
+                                  val launched = launchMetaMuse(this, directMeta)
+                                  lastStatusMessage = if (launched) {
+                                      "Triggered Meta Muse at RMS $rms"
+                                  } else {
+                                      "Speech heard (RMS $rms) but launch blocked — enable Display Over Other Apps"
+                                  }
                               }
                           }
-                      } catch (_: Throwable) {
-                          // Stop safely on audio hardware release
+                      } catch (err: Throwable) {
+                          lastStatusMessage = "Mic error: ${err.message}"
                       } finally {
+                          isServiceRunning = false
+                          currentRmsLevel = 0
                           try {
                               recorder.stop()
                           } catch (_: Throwable) {
@@ -321,35 +336,10 @@ jobs:
                   }
               }
 
-              private fun launchMetaMuse(preferDirectMeta: Boolean) {
-                  val metaIntent = packageManager.getLaunchIntentForPackage(META_MUSE_PACKAGE)?.apply {
-                      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
-                  }
-                  val voiceCommandIntent = Intent(Intent.ACTION_VOICE_COMMAND).apply {
-                      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                  }
-                  val assistIntent = Intent(Intent.ACTION_ASSIST).apply {
-                      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                  }
-
-                  val candidates = if (preferDirectMeta) {
-                      listOfNotNull(metaIntent, voiceCommandIntent, assistIntent)
-                  } else {
-                      listOfNotNull(voiceCommandIntent, assistIntent, metaIntent)
-                  }
-
-                  for (candidate in candidates) {
-                      try {
-                          startActivity(candidate)
-                          return
-                      } catch (_: Throwable) {
-                          // Try next fallback intent
-                      }
-                  }
-              }
-
               override fun onDestroy() {
                   running = false
+                  isServiceRunning = false
+                  currentRmsLevel = 0
                   wakeLock?.let { if (it.isHeld) it.release() }
                   super.onDestroy()
               }
@@ -374,10 +364,48 @@ jobs:
                   const val KEY_RMS_THRESHOLD = "rms_threshold"
                   const val KEY_COOLDOWN_MS = "cooldown_ms"
                   const val KEY_PREFER_DIRECT_META = "prefer_direct_meta"
-                  const val DEFAULT_RMS_THRESHOLD = 1600
+                  const val DEFAULT_RMS_THRESHOLD = 750
                   const val DEFAULT_COOLDOWN_MS = 15000L
-                  const val DEFAULT_DIRECT_META = false
+                  const val DEFAULT_DIRECT_META = true
                   private const val CHANNEL_ID = "meta_muse_voice_bridge_channel"
+
+                  @Volatile
+                  var currentRmsLevel: Int = 0
+
+                  @Volatile
+                  var isServiceRunning: Boolean = false
+
+                  @Volatile
+                  var lastStatusMessage: String = "Idle"
+
+                  fun launchMetaMuse(context: Context, preferDirectMeta: Boolean): Boolean {
+                      val pm = context.packageManager
+                      val metaIntent = pm.getLaunchIntentForPackage(META_MUSE_PACKAGE)?.apply {
+                          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                      }
+                      val voiceCommandIntent = Intent(Intent.ACTION_VOICE_COMMAND).apply {
+                          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                      }
+                      val assistIntent = Intent(Intent.ACTION_ASSIST).apply {
+                          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                      }
+
+                      val candidates = if (preferDirectMeta) {
+                          listOfNotNull(metaIntent, voiceCommandIntent, assistIntent)
+                      } else {
+                          listOfNotNull(voiceCommandIntent, assistIntent, metaIntent)
+                      }
+
+                      for (candidate in candidates) {
+                          try {
+                              context.startActivity(candidate)
+                              return true
+                          } catch (_: Throwable) {
+                              // Try next fallback intent
+                          }
+                      }
+                      return false
+                  }
               }
           }
 
@@ -390,14 +418,19 @@ jobs:
           import android.content.Intent
           import android.content.pm.PackageManager
           import android.graphics.Color
+          import android.net.Uri
           import android.os.Build
           import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
           import android.provider.Settings
           import android.view.Gravity
           import android.widget.Button
           import android.widget.LinearLayout
           import android.widget.RadioButton
           import android.widget.RadioGroup
+          import android.widget.ScrollView
+          import android.widget.SeekBar
           import android.widget.TextView
           import android.widget.Toast
           import androidx.activity.result.contract.ActivityResultContracts
@@ -407,6 +440,9 @@ jobs:
           class MainActivity : AppCompatActivity() {
 
               private lateinit var statusText: TextView
+              private lateinit var diagnosticsText: TextView
+              private lateinit var thresholdLabel: TextView
+              private val uiHandler = Handler(Looper.getMainLooper())
 
               private val permissionLauncher = registerForActivityResult(
                   ActivityResultContracts.RequestMultiplePermissions()
@@ -416,7 +452,14 @@ jobs:
                   if (micOk) {
                       startBridgeService()
                   } else {
-                      statusText.text = "Microphone permission is required so the bridge can hear when you speak."
+                      statusText.text = "Microphone permission is required."
+                  }
+              }
+
+              private val liveTicker = object : Runnable {
+                  override fun run() {
+                      refreshDiagnostics()
+                      uiHandler.postDelayed(this, 200)
                   }
               }
 
@@ -424,52 +467,115 @@ jobs:
                   super.onCreate(savedInstanceState)
 
                   val prefs = getSharedPreferences(MetaMuseVoiceTriggerService.PREFS_NAME, MODE_PRIVATE)
+                  val scroll = ScrollView(this).apply {
+                      setBackgroundColor(Color.parseColor("#0A0C10"))
+                  }
                   val root = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
-                      setBackgroundColor(Color.parseColor("#0A0C10"))
-                      setPadding(56, 80, 56, 64)
+                      setPadding(52, 64, 52, 64)
                   }
 
                   val title = TextView(this).apply {
                       text = "Meta Muse Voice Bridge"
-                      textSize = 24f
+                      textSize = 23f
                       setTextColor(Color.parseColor("#F3F4F6"))
                   }
 
                   val subtitle = TextView(this).apply {
-                      text = "Listens hands-free in the background and launches Meta's Muse (or your Default Digital Assistant) whenever you start speaking."
-                      textSize = 14f
+                      text = "Listens in the background and launches Meta's Muse app when you speak."
+                      textSize = 13f
                       setTextColor(Color.parseColor("#9CA3AF"))
-                      setPadding(0, 16, 0, 36)
+                      setPadding(0, 10, 0, 24)
                   }
 
                   statusText = TextView(this).apply {
-                      text = "Tap Start Always-On Bridge to arm hands-free detection."
+                      text = "Tap Grant Overlay Permission first, then Start Bridge."
                       textSize = 14f
                       setTextColor(Color.parseColor("#FBBF24"))
-                      setPadding(0, 0, 0, 32)
+                      setPadding(0, 0, 0, 14)
+                  }
+
+                  diagnosticsText = TextView(this).apply {
+                      text = "Checking device..."
+                      textSize = 12f
+                      setTextColor(Color.parseColor("#D1D5DB"))
+                      setBackgroundColor(Color.parseColor("#12151C"))
+                      setPadding(28, 22, 28, 22)
+                  }
+
+                  val overlayBtn = Button(this).apply {
+                      text = "1. Allow Display Over Other Apps (Required)"
+                      setBackgroundColor(Color.parseColor("#1E2430"))
+                      setTextColor(Color.parseColor("#FDE68A"))
+                      setOnClickListener {
+                          openOverlayPermissionSettings()
+                      }
+                  }
+
+                  val startBtn = Button(this).apply {
+                      text = "2. Start Always-On Bridge"
+                      setBackgroundColor(Color.parseColor("#F59E0B"))
+                      setTextColor(Color.parseColor("#0A0C10"))
+                      gravity = Gravity.CENTER
+                      setOnClickListener { ensurePermissionsAndStart() }
+                  }
+
+                  val stopBtn = Button(this).apply {
+                      text = "Pause Bridge"
+                      setBackgroundColor(Color.parseColor("#181C24"))
+                      setTextColor(Color.parseColor("#F3F4F6"))
+                      setOnClickListener {
+                          stopService(Intent(this@MainActivity, MetaMuseVoiceTriggerService::class.java))
+                          statusText.text = "Bridge paused."
+                      }
+                  }
+
+                  val currentThreshold = prefs.getInt(
+                      MetaMuseVoiceTriggerService.KEY_RMS_THRESHOLD,
+                      MetaMuseVoiceTriggerService.DEFAULT_RMS_THRESHOLD
+                  )
+
+                  thresholdLabel = TextView(this).apply {
+                      text = "Voice Trigger Threshold: $currentThreshold (Lower = more sensitive)"
+                      textSize = 13f
+                      setTextColor(Color.parseColor("#D1D5DB"))
+                      setPadding(0, 28, 0, 8)
+                  }
+
+                  val thresholdSlider = SeekBar(this).apply {
+                      max = 3000
+                      progress = currentThreshold.coerceIn(150, 3000)
+                      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                          override fun onProgressChanged(seekBar: SeekBar?, value: Int, fromUser: Boolean) {
+                              val clamped = value.coerceAtLeast(150)
+                              thresholdLabel.text = "Voice Trigger Threshold: $clamped (Lower = more sensitive)"
+                              prefs.edit().putInt(MetaMuseVoiceTriggerService.KEY_RMS_THRESHOLD, clamped).apply()
+                          }
+                          override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                          override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+                      })
                   }
 
                   val modeLabel = TextView(this).apply {
                       text = "Launch Target"
                       textSize = 13f
                       setTextColor(Color.parseColor("#D1D5DB"))
-                      setPadding(0, 12, 0, 8)
+                      setPadding(0, 24, 0, 8)
                   }
 
                   val targetGroup = RadioGroup(this)
-                  val optDefaultAssistant = RadioButton(this).apply {
-                      id = 1001
-                      text = "Default Digital Assistant (ACTION_VOICE_COMMAND)"
-                      setTextColor(Color.parseColor("#E5E7EB"))
-                  }
                   val optDirectMeta = RadioButton(this).apply {
                       id = 1002
                       text = "Direct Launch Meta Muse (com.facebook.aura)"
                       setTextColor(Color.parseColor("#E5E7EB"))
                   }
-                  targetGroup.addView(optDefaultAssistant)
+                  val optDefaultAssistant = RadioButton(this).apply {
+                      id = 1001
+                      text = "Default Digital Assistant (ACTION_VOICE_COMMAND)"
+                      setTextColor(Color.parseColor("#E5E7EB"))
+                  }
                   targetGroup.addView(optDirectMeta)
+                  targetGroup.addView(optDefaultAssistant)
 
                   val preferDirect = prefs.getBoolean(
                       MetaMuseVoiceTriggerService.KEY_PREFER_DIRECT_META,
@@ -483,21 +589,23 @@ jobs:
                       ).apply()
                   }
 
-                  val startBtn = Button(this).apply {
-                      text = "Start Always-On Bridge"
-                      setBackgroundColor(Color.parseColor("#F59E0B"))
-                      setTextColor(Color.parseColor("#0A0C10"))
-                      gravity = Gravity.CENTER
-                      setOnClickListener { ensurePermissionsAndStart() }
-                  }
-
-                  val stopBtn = Button(this).apply {
-                      text = "Pause Bridge"
+                  val testLaunchBtn = Button(this).apply {
+                      text = "Test Launch Meta Muse Now"
                       setBackgroundColor(Color.parseColor("#181C24"))
-                      setTextColor(Color.parseColor("#F3F4F6"))
+                      setTextColor(Color.parseColor("#FDE68A"))
                       setOnClickListener {
-                          stopService(Intent(this@MainActivity, MetaMuseVoiceTriggerService::class.java))
-                          statusText.text = "Paused."
+                          val direct = prefs.getBoolean(
+                              MetaMuseVoiceTriggerService.KEY_PREFER_DIRECT_META,
+                              MetaMuseVoiceTriggerService.DEFAULT_DIRECT_META
+                          )
+                          val ok = MetaMuseVoiceTriggerService.launchMetaMuse(this@MainActivity, direct)
+                          if (!ok) {
+                              Toast.makeText(
+                                  this@MainActivity,
+                                  "Could not open Meta Muse (com.facebook.aura). Make sure Meta's Muse app is installed.",
+                                  Toast.LENGTH_LONG
+                              ).show()
+                          }
                       }
                   }
 
@@ -517,15 +625,87 @@ jobs:
                   root.addView(title)
                   root.addView(subtitle)
                   root.addView(statusText)
-                  root.addView(modeLabel)
-                  root.addView(targetGroup)
+                  root.addView(diagnosticsText)
+                  root.addView(overlayBtn)
                   root.addView(startBtn)
                   root.addView(stopBtn)
+                  root.addView(thresholdLabel)
+                  root.addView(thresholdSlider)
+                  root.addView(modeLabel)
+                  root.addView(targetGroup)
+                  root.addView(testLaunchBtn)
                   root.addView(defaultAppsBtn)
-                  setContentView(root)
+
+                  scroll.addView(root)
+                  setContentView(scroll)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  uiHandler.post(liveTicker)
+              }
+
+              override fun onPause() {
+                  super.onPause()
+                  uiHandler.removeCallbacks(liveTicker)
+              }
+
+              private fun refreshDiagnostics() {
+                  val overlayGranted = Settings.canDrawOverlays(this)
+                  val micGranted = ContextCompat.checkSelfPermission(
+                      this,
+                      Manifest.permission.RECORD_AUDIO
+                  ) == PackageManager.PERMISSION_GRANTED
+                  val metaInstalled = packageManager.getLaunchIntentForPackage(
+                      MetaMuseVoiceTriggerService.META_MUSE_PACKAGE
+                  ) != null
+                  val rms = MetaMuseVoiceTriggerService.currentRmsLevel
+                  val running = MetaMuseVoiceTriggerService.isServiceRunning
+                  val msg = MetaMuseVoiceTriggerService.lastStatusMessage
+
+                  diagnosticsText.text = buildString {
+                      appendLine("Overlay (Background Launch): " + if (overlayGranted) "GRANTED" else "MISSING — tap step 1")
+                      appendLine("Microphone Permission: " + if (micGranted) "GRANTED" else "NOT GRANTED")
+                      appendLine("Meta Muse Installed: " + if (metaInstalled) "YES (com.facebook.aura)" else "NOT FOUND")
+                      appendLine("Bridge Running: " + if (running) "YES" else "NO")
+                      appendLine("Live Mic Level (RMS): $rms")
+                      append("Last Event: $msg")
+                  }
+              }
+
+              private fun openOverlayPermissionSettings() {
+                  try {
+                      startActivity(
+                          Intent(
+                              Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                              Uri.parse("package:$packageName")
+                          )
+                      )
+                  } catch (_: Throwable) {
+                      try {
+                          startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION))
+                      } catch (_: Throwable) {
+                          startActivity(
+                              Intent(
+                                  Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                  Uri.parse("package:$packageName")
+                              )
+                          )
+                      }
+                  }
               }
 
               private fun ensurePermissionsAndStart() {
+                  if (!Settings.canDrawOverlays(this)) {
+                      Toast.makeText(
+                          this,
+                          "Please turn on 'Allow display over other apps' so Android lets the bridge open Meta Muse from the background.",
+                          Toast.LENGTH_LONG
+                      ).show()
+                      openOverlayPermissionSettings()
+                      return
+                  }
+
                   val needed = mutableListOf<String>()
                   if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
                       != PackageManager.PERMISSION_GRANTED
@@ -553,7 +733,7 @@ jobs:
                   } else {
                       startService(intent)
                   }
-                  statusText.text = "Listening in background. Speak anytime to trigger Meta's Muse."
+                  statusText.text = "Bridge active! Speak to watch Live Mic Level (RMS) and trigger Meta Muse."
               }
           }
 
